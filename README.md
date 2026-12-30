@@ -41,8 +41,8 @@ The first `build` also loads Android's own program for such packages, 20 MB, fro
 
 | | |
 |---|---|
-| nubia Neo 5 Max (Z2572N) | All three commands with nothing but a dump, over two packages: 33 of 33 images right |
+| nubia Neo 5 Max (Z2572N) | All three commands with nothing but a dump, over two packages: 33 of 33 images right. The phone runs MyOS 16.0.3 from these images |
 | REDMAGIC 9 Pro (NX769J) | `build` from a complete package and the three packages after it: 38 of 38 images right. `check` finds nothing for this phone, [what then?](docs/help.md#if-it-stops) |
-| Nobody has tested | reading the base from a real rooted phone, any other phone, and flashing the images |
+| Nobody has tested | reading the base from a real rooted phone, any other phone, and flashing the images on any phone but the nubia Neo 5 Max |
 
 The tool is under the [Apache License 2.0](LICENSE), the images are ZTE's software. This project has nothing to do with ZTE.
