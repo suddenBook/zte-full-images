@@ -20,9 +20,11 @@ import random
 import re
 import shutil
 import struct
+import subprocess
 import sys
 import tempfile
 import threading
+import tracemalloc
 import unittest
 import zipfile
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -248,7 +250,7 @@ PROPERTIES = {
 }
 
 
-def updater(server, kind='HMAC'):
+def updater(server, kind='HMAC', name='com.zte.zdm'):
     """An updater app with a login of its own"""
 
     def leaves(**values):
@@ -258,6 +260,7 @@ def updater(server, kind='HMAC'):
     right = leaves(AAuthLevel='CLCRED', AAuthType=kind, AAuthName='me', AAuthSecret='secret', AAuthData='Zmlyc3Q=')
     return make_zip(
         {
+            'AndroidManifest.xml': bytes([len(name), 0]) + name.encode('utf-16-le') + b'\0\0',
             'assets/tree/tree.xml': f'<t><node><name>a</name>{other}</node><node><name>b</name>{right}</node></t>',
             'assets/config/zdm.xml': f'<map><string name="server_addr">{server}/dm</string></map>',
         }
@@ -569,7 +572,7 @@ class Asking(Base):
             ('https://a.com/x', 'https://a.com/x'),
         ):
             self.assertEqual(tool.encrypted(address), expected)
-        for address in ('http://a.com:8080/x', 'ftp://a.com/x', 'file:///etc/passwd', 'x'):
+        for address in ('http://a.com:8080/x', 'ftp://a.com/x', 'file:///etc/passwd', 'x', 'http://a:b/', 'http://['):
             self.assertRaises(tool.Trouble, tool.encrypted, address)
 
 
@@ -633,12 +636,13 @@ class Loading(Base):
         for command in 'download', 'build':
             self.assertIn('is not from the phone on the cable', self.run_tool(command, code=1))
         os.remove('packages/otacerts.zip')
-        self.assertIn('nobody whom the phone trusts', self.run_tool('build', code=1))
+        self.assertIn('not signed by somebody who may', self.run_tool('build', code=1))
         (self.phone / 'getprop.txt').unlink()
         self.put('packages', {'a.zip': make_package(TWO)})
         said = self.run_tool('build')
         self.assertIn('no devices/emulators found\nSo packages/otacerts.zip says who may sign', said)
-        self.assertIn('No phone has confirmed this file', said.splitlines()[-2])
+        self.assertIn('No phone has confirmed this file', said.splitlines()[-3])
+        self.assertIn('Nothing here says which phone you have', said.splitlines()[-2])
 
     def test_certificates(self):
         (self.phone / 'system/etc/security/otacerts.zip').unlink()
@@ -674,32 +678,32 @@ class Building(Base):
     def test_from_the_phone(self):
         said = self.run_tool('build')
         self.made(3, THREE)
-        self.assertIn('images/2026.3 holds 4 images for zte/X1-EEA/X1DEV: OS3, IN_XV1.0.0B03 (2026.3)', said)
+        self.assertIn('images/2026.3 holds 4 images of IN_XV1.0.0B03 (2026.3) for zte/X1-EEA/X1DEV, sec', said)
         self.assertEqual([p.name for p in Path('images').iterdir()], ['2026.3'])
         self.assertNotRegex(self.log(), r'dd if=\S+_a ')
 
     def test_keep(self):
         self.run_tool('build', '--keep')
-        self.assertEqual({p.name for p in Path('images').iterdir()}, {'2026.1.from-phone', '2026.2', '2026.3'})
-        self.assertEqual({p.stem: p.read_bytes() for p in Path('images/2026.1.from-phone').glob('*.cut')}, ONE)
+        self.assertEqual({p.name for p in Path('images').iterdir()}, {'2026.1.taken', '2026.2', '2026.3'})
+        self.assertEqual({p.stem: p.read_bytes() for p in Path('images/2026.1.taken').glob('*.cut')}, ONE)
         self.made(2, TWO)
         # A later run doesn't delete what this one has kept
         for build in 2, 3:
             shutil.rmtree(f'images/2026.{build}')
         self.run_tool('build')
-        self.assertEqual({p.name for p in Path('images').iterdir()}, {'2026.1.from-phone', '2026.3'})
+        self.assertEqual({p.name for p in Path('images').iterdir()}, {'2026.1.taken', '2026.3'})
         # Nor does one that reads more than was kept
         shutil.rmtree('images/2026.3')
-        os.remove('images/2026.1.from-phone/system.cut')
+        os.remove('images/2026.1.taken/system.cut')
         self.run_tool('build')
-        self.assertEqual({p.stem for p in Path('images/2026.1.from-phone').iterdir()}, set(ONE) - {'system'})
+        self.assertEqual({p.stem for p in Path('images/2026.1.taken').iterdir()}, set(ONE) - {'system'})
 
     def test_another_region(self):
         self.assertNotIn('CAREFUL', self.run_tool('build'))
         shutil.rmtree('images')
         self.put('packages', {'z.zip': make_package(TWO, build=9, post_build='zte/X1-UN/X1DEV:16/9')})
         said = self.run_tool('build', '--into', 'new/images')
-        self.assertIn('made for zte/X1-UN/X1DEV, but the phone is zte/X1-EEA/X1DEV', said)
+        self.assertIn('made for zte/X1-UN/X1DEV, but the phone on the cable is zte/X1-EEA/X1DEV', said)
 
     def test_one_run_at_a_time(self):
         with tool.alone(Path()):
@@ -718,7 +722,7 @@ class Building(Base):
         with mock.patch.dict(os.environ, BREAK='system'):
             self.run_tool('build', code=1)
         (self.phone / 'getprop.txt').unlink()
-        self.assertIn('images/2026.1.from-phone is left from an earlier run', self.run_tool('build'))
+        self.assertIn('images/2026.1.taken is left from an earlier run', self.run_tool('build'))
         self.made(3, THREE)
 
     def test_from_folders(self):
@@ -832,7 +836,8 @@ class Building(Base):
         self.assertIn('no root', self.run_tool('build', code=1))
         (self.phone / 'getprop.txt').unlink()
         said = self.run_tool('build', code=1)
-        self.assertIn('There is no image of system, vbmeta, product, init_boot from build 2026.1. Such images', said)
+        self.assertIn('There is no image of system, vbmeta, product, init_boot from build 2026.1.', said)
+        self.assertIn('Such images can come from the rooted phone', said)
         self.assertIn('no devices', said)
 
     def test_partitions_of_one_phone(self):
@@ -955,7 +960,7 @@ class Building(Base):
             self.put('packages', {'a.zip': strange})
             self.run_tool('build', code=1)
         self.put('packages', {'a.zip': make_package(TWO, key=STRANGER), 'otacerts.zip': ZTE.certificates()})
-        self.assertIn('nobody whom the phone trusts', self.run_tool('build', code=1))
+        self.assertIn('not signed by somebody who may', self.run_tool('build', code=1))
         self.assertIn('Nobody has checked who signed', self.run_tool('build', '--unsigned'))
 
     def test_kind_that_the_extractor_does_not_know(self):
@@ -975,6 +980,368 @@ class Building(Base):
         )
         for line in self.log().splitlines():
             self.assertRegex(line.replace(str(self.phone), ''), f'^({allowed})$')
+
+
+# ----------------------------------------------------------------------------------------------------------------------
+# Images instead of a phone
+
+
+PROGRAMS_PATH = os.environ['PATH'] + ':/usr/sbin:/sbin'
+MAKERS = {name: shutil.which(name, path=PROGRAMS_PATH) for name in ('mke2fs', 'debugfs', 'mkfs.erofs')}
+
+
+def make_filesystem(files, maker, *options):
+    """An image with these files, made by the program that is usual for it"""
+    with tempfile.TemporaryDirectory() as home:
+        image = Path(home, 'image')
+        for path, data in files.items():
+            place = Path(home, 'files' + path)
+            place.parent.mkdir(parents=True, exist_ok=True)
+            place.write_bytes(data)
+        if maker == 'mke2fs':
+            words = ['-q', '-t', 'ext4', '-b', '4096', *options, '-d', f'{home}/files', image, '8M']
+        else:
+            words = ['--quiet', *options, image, f'{home}/files']
+        subprocess.run([MAKERS[maker], *words], check=True, capture_output=True)
+        return image.read_bytes()
+
+
+def make_super(*lists):
+    """A dump of super with a list of partitions for each slot, and every partition in two places"""
+    blobs, metadata = b'', b''
+    for partitions in lists:
+        names = extents = b''
+        for i, (name, image) in enumerate(partitions.items()):
+            half = len(image) // 1024 * 512
+            names += struct.pack('<36sIIII', name.encode(), 1, i * 2, 2, 0)
+            for data in (image[half:], image[:half]):  # what comes first lies behind
+                blobs += data
+            begin = 2048 + (len(blobs) - len(image)) // 512
+            extents += struct.pack('<QIQI', half // 512, 0, begin + (len(image) - half) // 512, 0)
+            extents += struct.pack('<QIQI', (len(image) - half) // 512, 0, begin, 0)
+        tables = ((0, len(partitions), 52), (len(names), len(partitions) * 2, 24), (0, 0, 48), (0, 0, 64))
+        head = struct.pack('<IHHI32sI', 0x414C5030, 10, 2, 256, b'', len(names + extents))
+        head += hashlib.sha256(names + extents).digest() + b''.join(struct.pack('<III', *table) for table in tables)
+        metadata += (summed(head.ljust(256, b'\0'), 12) + names + extents).ljust(65536, b'\0')
+    geometry = summed(struct.pack('<II32sIII', 0x616C4467, 52, b'', 65536, len(lists), 4096), 8).ljust(4096, b'\0')
+    return (bytes(4096) + geometry * 2 + metadata).ljust(2048 * 512, b'\0') + blobs
+
+
+def summed(data, at):
+    """The same with its own checksum at this place"""
+    return data[:at] + hashlib.sha256(data).digest() + data[at + 32 :]
+
+
+class Reading(unittest.TestCase):
+    """The filesystems that images can have"""
+
+    FILES = {
+        '/empty': b'',
+        '/one': b'1',
+        **{f'/deep/er/{size}': random.randbytes(size) for size in (4095, 4096, 4097, 99999)},
+        '/deep/text': b''.join(b'line %d of a long text\n' % (i * i) for i in range(30000)),
+        '/deep/runs': b'a' * 99999 + random.randbytes(5000) + b'bc' * 70000 + bytes(300000),
+        **{f'/many/{i} {"x" * 60}': str(i).encode() * i for i in range(400)},
+    }
+
+    def compare(self, image):
+        files = tool.Filesystem.of(io.BytesIO(image))
+        for path, data in self.FILES.items():
+            self.assertEqual(files.read(path), data, path)
+        self.assertEqual(files.names('/many'), sorted(path[6:] for path in self.FILES if path.startswith('/many/')))
+        for absent in ('/none', '/none/at/all', '/deep/none'):
+            self.assertIsNone(files.read(absent))
+            self.assertEqual(files.names(absent), [])
+        return files
+
+    @unittest.skipUnless(MAKERS['mke2fs'], 'needs e2fsprogs')
+    def test_ext4(self):
+        for options in ((), ('-O', '^64bit'), ('-O', '^has_journal', '-I', '128', '-g', '256')):
+            with self.subTest(options):
+                self.compare(make_filesystem(self.FILES, 'mke2fs', *options))
+
+    @unittest.skipUnless(MAKERS['mke2fs'], 'needs e2fsprogs')
+    def test_ext4_with_holes(self):
+        """So many pieces that their list needs blocks of its own"""
+        with tempfile.TemporaryDirectory() as home:
+            Path(home, 'files').mkdir()
+            with open(Path(home, 'files/holes'), 'wb') as file:
+                for i in range(0, 900, 2):
+                    file.seek(i * 4096)
+                    file.write(b'%d' % i * 1000)
+            with open(Path(home, 'files/reserved'), 'wb') as file:
+                file.truncate(16384)
+            data = Path(home, 'files/holes').read_bytes()
+            words = ['-q', '-t', 'ext4', '-b', '4096', '-d', f'{home}/files', f'{home}/image', '8M']
+            subprocess.run([MAKERS['mke2fs'], *words], check=True, capture_output=True)
+            # Blocks that belong to a file, but that nothing was written to yet
+            words = ['-w', '-R', 'fallocate /reserved 0 3', f'{home}/image']
+            subprocess.run([MAKERS['debugfs'], *words], check=True, capture_output=True)
+            image = bytearray(Path(home, 'image').read_bytes())
+            files = tool.Filesystem.of(io.BytesIO(image))
+            self.assertEqual(files.read('/holes'), data)
+            self.assertEqual(files.read('/reserved'), bytes(16384))
+            # A list that names itself as the next one
+            block = next(i for i in range(0, len(image), 4096) if image[i : i + 2] == b'\x0a\xf3')
+            image[block : block + 24] = struct.pack('<4HIIIHH', 0xF30A, 1, 340, 1, 0, 0, block // 4096, 0, 0)
+            self.assertRaises(ValueError, tool.Filesystem.of(io.BytesIO(image)).read, '/holes')
+
+    @unittest.skipUnless(MAKERS['mkfs.erofs'], 'needs erofs-utils')
+    def test_erofs(self):
+        for options in ((), ('-zlz4hc',), ('-zlz4', '-Elegacy-compress'), ('-zlz4hc', '-C65536'), ('-T0', '-zlz4hc')):
+            with self.subTest(options):
+                self.compare(make_filesystem(self.FILES, 'mkfs.erofs', *options))
+
+    @unittest.skipUnless(MAKERS['mkfs.erofs'], 'needs erofs-utils')
+    def test_erofs_of_an_unknown_kind(self):
+        """A file is read rightly or refused, never read wrongly"""
+        for option in ('-Eztailpacking', '-Eall-fragments', '-Ededupe', '-b16384', '-zdeflate'):
+            with self.subTest(option):
+                words = [option] if option.startswith('-z') else ['-zlz4hc', option]
+                files = tool.Filesystem.of(io.BytesIO(make_filesystem(self.FILES, 'mkfs.erofs', *words)))
+                for path, data in self.FILES.items():
+                    with contextlib.suppress(ValueError):
+                        self.assertEqual(files.read(path), data, path)
+
+    def test_damaged_archives(self):
+        """Certificates and updater come from a file that can be damaged anywhere"""
+        packed = io.BytesIO()
+        with zipfile.ZipFile(packed, 'w', zipfile.ZIP_DEFLATED) as archive:
+            for data in ZTE.certificates(), updater('https://dms.ztems.com'):
+                with zipfile.ZipFile(io.BytesIO(data)) as plain:
+                    for name in plain.namelist():
+                        archive.writestr(name, plain.read(name))
+        good = packed.getvalue()
+        self.assertEqual(tool.read_keys(good, ''), tool.read_keys(ZTE.certificates(), ''))
+        self.assertEqual(tool.Login.of(good).server, 'https://dms.ztems.com/dm')
+        for _ in range(2000):
+            bad = bytearray(good)
+            bad[random.randrange(len(bad))] ^= 1 << random.randrange(8)
+            with contextlib.suppress(tool.Trouble):
+                tool.read_keys(bad, '')
+            with contextlib.suppress(tool.Trouble):
+                tool.Login.of(bad)
+        for strange in ('http://[', 'http://a:b', 'dms', ''):
+            self.assertRaises(tool.Trouble, tool.Login.of, updater(strange))
+
+    def test_archives_that_unpack_to_a_lot(self):
+        large = io.BytesIO()
+        with zipfile.ZipFile(large, 'w', zipfile.ZIP_DEFLATED) as archive:
+            for name in 'cert.pem', 'assets/tree/tree.xml', 'assets/config/zdm.xml':
+                archive.writestr(name, bytes(60 << 20))
+        tracemalloc.start()
+        self.addCleanup(tracemalloc.stop)
+        for parse in lambda data: tool.read_keys(data, ''), tool.Login.of:
+            self.assertRaises(tool.Trouble, parse, large.getvalue())
+        self.assertLess(tracemalloc.get_traced_memory()[1], 20 << 20)
+
+    def test_damaged_packs(self):
+        for bad in (b'', b'\xf0', b'\x10a', b'\x10a\x05\x00', b'\x10a\x00\x00'):
+            self.assertRaises((ValueError, IndexError), tool.unpack_lz4, bad, 100)
+
+
+@unittest.skipUnless(MAKERS['mke2fs'], 'needs e2fsprogs')
+class WithoutPhone(Base):
+    """A folder with images is enough for every command"""
+
+    def setUp(self):
+        super().setUp()
+        (self.phone / 'getprop.txt').unlink()
+        self.old = self.version('OS1', '1001')
+        self.new = {name: image + b'more' * 128 for name, image in self.old.items()}
+        self.server.offers = {
+            'OS1_IN_XV1.0.0B01_VAR': ('IN_XV1.0.0B01_TO_IN_XV1.0.0B02', make_package(self.new, self.old), 'OS2')
+        }
+        self.where = '--images', 'base', '--server', self.server.address + '/dm'
+
+    def version(self, shown, built, **more):
+        """The images of a version, with system and vendor as they are on a phone"""
+        told = {k: v for k, v in PROPERTIES.items() if 'build' in k and 'fingerprint' not in k}
+        told.update({'ro.build.display.id': shown, 'ro.build.date.utc': built, 'ro.product.system.model': 'X1'})
+        system = {
+            '/system/build.prop': '\n'.join(f'{k}={v}' for k, v in told.items()).encode(),
+            '/system/etc/security/otacerts.zip': ZTE.certificates(),
+            '/system/priv-app/a_dm/shop.apk': updater('http://shop', name='com.zte.zdm.app'),
+            '/system/priv-app/dm/dm.apk': updater(self.server.address),
+            '/system/priv-app/dm/oat/dm.odex': b'',
+            **{
+                f'/system/carrier/projects/{name}/prop_fixed.txt': f'ro.oem.key1={name} \n{text}'.encode()
+                for name, text in (
+                    ('ABC', 'ro.build.display.id=O0 '),
+                    ('OTHER', 'ro.build.display.id=OS1X'),
+                    ('VAR', ''),
+                )
+            },
+        }
+        vendor = {
+            '/build.prop': b'ro.vendor.feature.zte_feature_transform=true\nro.build.display.id=VENDOR\n'
+            b'ro.product.vendor.device=X1DEV\nro.vendor.build.fingerprint=zte/X1-EEA/X1DEV:16/1'
+        }
+        return {
+            'vbmeta': f'vbmeta of {shown}'.encode() * 99,
+            'system': make_filesystem({**system, **more}, 'mke2fs'),
+            'vendor': make_filesystem(vendor, 'mke2fs'),
+        }
+
+    def untouched(self):
+        """Nobody has even looked for a phone"""
+        self.assertFalse((self.phone / 'log').exists())
+
+    def test_every_command(self):
+        self.put('base', {'a.img': self.old['vbmeta'], 'b': self.old['system'], 'c.bin': self.old['vendor']})
+        said = self.run_tool('check', *self.where)
+        self.assertIn('These images serve 3 sales variants', said)
+        self.assertIn('nothing for OS1X_IN_XV1.0.0B01_OTHER\n  found for OS1_IN_XV1.0.0B01_VAR\n', said)
+        next_step = 'download --software OS1_IN_XV1.0.0B01_VAR --images base'
+        self.assertIn(f'Next: python3 zte-full-images.py {next_step}\n', said)
+        asked = [f'{v}{w}' for v in ('OS1_IN_XV1.0.0B01_VAR', 'OS2_IN_XV1.0.0B02_VAR') for w in ('_SDCARD', '')]
+        self.assertEqual([a for a in self.server.asked if 'OTHER' not in a], asked)
+        self.server.asked.clear()
+        self.run_tool(*next_step.split(), *self.where[2:], '--into', 'other place')
+        self.assertEqual(self.server.asked, asked)
+        self.assertIn('Next: python3 zte-full-images.py build --images base', self.run_tool('download', *self.where))
+        self.assertFalse(Path('packages/otacerts.zip').exists(), 'only a phone may leave this file')
+        said = self.run_tool('build', '--images', 'base')
+        self.assertIn('was only compared with base/b, not with a phone', said)
+        self.made(2, self.new)
+        self.untouched()
+
+    def test_super(self):
+        """Lists can be out of date: they name an old system, or the present one without its end and so no updater"""
+        older = self.version('OS0', '1000')
+        without_end = self.version('OS1', '1001', **{'/system/priv-app/dm/dm.apk': b''})
+        private = make_filesystem({'/build.prop': b'ro.vendor.feature.cust_name=PRIVATE'}, 'mke2fs')
+        now = {'persist_a': private, 'system_b': self.old['system'], 'vendor_b': self.old['vendor']}
+        dump = make_super(
+            {'system_a': older['system'], 'vendor_a': b'no longer here' * 512},
+            {'system_a': without_end['system']},
+            now,
+        )
+        self.put('base', {'super.img': dump, 'vbmeta_b.img': self.old['vbmeta'], 'nvram.img': b'private'})
+        self.put('packages', {'a.zip': make_package(self.new, self.old)})
+        self.assertIn('(2026.2)', self.run_tool('check', *self.where))
+        self.assertNotIn('PRIVATE', ''.join(self.server.received))
+        self.assertIn('Taking system_b', self.run_tool('build', '--images', 'base', '--keep'))
+        self.made(2, self.new)
+        kept = {path.name: path.read_bytes() for path in Path('images/2026.1.taken').iterdir()}
+        self.assertEqual(kept, {f'{name}.cut': self.old[name] for name in ('system', 'vendor')})
+        shutil.rmtree('images')
+        self.run_tool('build', '--images', 'base')
+        self.assertEqual([p.name for p in Path('images').iterdir()], ['2026.2'])
+        self.put('base', {'super.img': dump[:-600000]})
+        self.assertIn('gave only', self.run_tool('build', '--images', 'base', '--into', 'again/images', code=1))
+        self.put('base', {'super.img': dump[:12300]})
+        self.assertIn('is damaged', self.run_tool('check', *self.where, code=1))
+        # What isn't there is said before anything is copied
+        self.put('base', {'super.img': dump, 'vbmeta_b.img': b'changed' * 999})
+        said = self.run_tool('build', '--images', 'base', '--into', 'third/images', code=1)
+        self.assertIn('There is no image of vbmeta from build 2026.1 in base', said)
+        self.assertFalse(Path('third/images').exists())
+        self.untouched()
+
+    def test_damaged_list_of_super(self):
+        dump = make_super({'system_a': b'x' * 4096})
+        for bit in (*range(4096 * 8, 4148 * 8, 7), *range(12288 * 8, 12420 * 8, 7), *range(12544 * 8, 12644 * 8, 7)):
+            image = io.BytesIO(dump)
+            image.name = 'super'
+            image.getbuffer()[bit // 8] ^= 1 << bit % 8
+            with self.subTest(bit), contextlib.suppress(tool.Trouble):
+                self.assertEqual([*tool.partitions_in(image)], [])
+
+    def test_phone_on_the_cable(self):
+        """It has nothing to do with the dump"""
+        self.properties({**PROPERTIES, 'ro.product.device': 'Y2DEV', 'ro.build.date.utc': '9999'})
+        self.put('base', self.old)
+        self.run_tool('download', *self.where)
+        self.run_tool('build', '--images', 'base')
+        self.made(2, self.new)
+        shutil.rmtree('images')
+        os.remove('base/vbmeta')
+        self.assertIn('no image of vbmeta', self.run_tool('build', '--images', 'base', code=1))
+        self.untouched()
+        # Unless the dump can't be read
+        self.put('base', {'system': b'\x3a\xff\x26\xed' + bytes(9999)})
+        said = self.run_tool('build', '--images', 'base', code=1)
+        self.assertIn('base/system is a sparse image, simg2img turns it into a plain one. So the phone on the', said)
+        self.assertIn('but the phone on the cable is Y2DEV', said)
+
+    def test_files_of_another_phone(self):
+        """They are compared with the packages, and not the phone on the cable"""
+        self.properties({**PROPERTIES, 'ro.product.device': 'Y2DEV'})
+        lines = {**PROPERTIES, 'ro.product.device': '', 'ro.product.vendor.device': 'X1DEV'}
+        self.put(
+            '.',
+            {
+                'props': '\n'.join(f'{k}={v}' for k, v in lines.items() if v).encode(),
+                'app': updater(self.server.address),
+                'certs': ZTE.certificates(),
+            },
+        )
+        files = '--props', 'props', '--updater', 'app', '--certificates', 'certs'
+        self.run_tool('download', *files)
+        self.server.offers['OS1_IN_XV1.0.0B01_VAR'] = 'A_TO_B', make_package(self.new, self.old, pre_device='Z3'), ''
+        self.assertIn('is made for Z3, but props is X1DEV', self.run_tool('download', *files, code=1))
+        self.untouched()
+
+    def test_complete_package_beside_a_part_of_a_dump(self):
+        self.put('base', {name: self.old[name] for name in ('system', 'vendor')})
+        self.put('packages', {'a.zip': make_package(self.new, self.old)})
+        self.assertIn('no image of vbmeta', self.run_tool('build', '--images', 'base', code=1))
+        self.put('packages', {'b.zip': make_package(self.old, build=1)})
+        self.run_tool('build', '--images', 'base')
+        self.made(2, self.new)
+
+    def test_dump_of_both_slots(self):
+        """The other slot holds the small images of a newer version, for an update that waited for a restart"""
+        small = {f'p{i}': b'%d' % i * (i + 9) for i in range(12)}
+        one, two = {**self.old, **small}, {**self.new, **{name: image + b'2' for name, image in small.items()}}
+        three = {name: image + b'3' for name, image in two.items()}
+        self.put('base', {f'{name}_a.img': image for name, image in one.items()})
+        self.put('base', {f'{name}_b.img': two[name] for name in small})
+        self.put('packages', {'a.zip': make_package(two, one), 'b.zip': make_package(three, two, 3)})
+        self.run_tool('build', '--images', 'base')
+        self.made(3, three)
+
+    def test_only_servers_of_zte(self):
+        self.put('base', self.old)
+        said = self.run_tool('check', '--images', 'base', code=1)
+        self.assertIn(f'asks {self.server.address}/dm, which is no server of ZTE', said)
+        self.assertFalse(self.server.received)
+
+    def test_packages_for_other_images(self):
+        self.put('base', self.old)
+        self.put('packages', {'a.zip': make_package(self.new, self.old, key=STRANGER)})
+        self.assertIn('not signed by somebody who may', self.run_tool('build', '--images', 'base', code=1))
+        self.put('packages', {'a.zip': make_package({'vbmeta': b'x' * 99}, {'vbmeta': b'x'})})
+        said = self.run_tool('build', '--images', 'base', code=1)
+        self.assertIn('There is no image of vbmeta from build 2026.1 in base', said)
+        self.put('packages', {'a.zip': make_package(self.new, build=0)})
+        self.assertIn('leads back to an older version', self.run_tool('build', '--images', 'base', code=1))
+        self.put('packages', {'a.zip': make_package(self.new, build=9, pre_device='Y2DEV')})
+        said = self.run_tool('build', '--images', 'base', code=1)
+        self.assertIn('is made for Y2DEV, but base/system is X1DEV', said)
+        self.put('packages', {'a.zip': make_package(self.new, build=9, post_build='zte/X1-UN/X1DEV:16/9')})
+        said = self.run_tool('build', '--images', 'base')
+        self.assertIn('CAREFUL: these images are made for zte/X1-UN/X1DEV, but base/system is zte/X1-EEA/X1DEV', said)
+
+    def test_images_that_say_nothing(self):
+        self.put('base', {'system.img': b'\x3a\xff\x26\xed' + bytes(9999), 'vendor.img': self.old['vendor']})
+        said = self.run_tool('check', *self.where, code=1)
+        self.assertIn('no image of system in base', said)
+        self.assertIn('base/system.img is a sparse image', said)
+        self.put('base', {'system.img': self.old['system'][:200000]})
+        self.assertIn('base/system.img can\'t be read', self.run_tool('download', *self.where, code=1))
+        self.put('base', {'system.img': self.old['system'], 'vendor.img': b''})
+        self.assertIn('no image of vendor in base', self.run_tool('check', *self.where, code=1))
+        self.assertIn('nowhere doesn\'t exist', self.run_tool('check', '--images', 'nowhere', code=1))
+        self.untouched()
+
+    def test_updater_that_is_not_there(self):
+        without = self.version('OS1', '1001', **{'/system/priv-app/dm/dm.apk': b'not an app'})
+        self.put('base', without)
+        self.assertIn('base/system doesn\'t have com.zte.zdm', self.run_tool('check', *self.where, code=1))
+        self.put('.', {'app': updater(self.server.address)})
+        self.assertIn('(2026.2)', self.run_tool('check', *self.where, '--updater', 'app'))
 
 
 if __name__ == '__main__':

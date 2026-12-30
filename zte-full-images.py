@@ -10,7 +10,8 @@ incremental packages.
   build      puts them onto the images of the present version and compares every new image with ZTE's checksum
 
 Everything happens on this computer. The phone is only read: its version, the name and password that are built into its
-updater, and for build the images of the present version. Nothing is flashed.
+updater, and for build the images of the present version. Whoever has these images already can name them with --images,
+and then no phone is needed. Nothing is flashed.
 """
 
 import argparse
@@ -23,9 +24,11 @@ import hashlib
 import html
 import http.client
 import io
+import itertools
 import os
 import platform
 import re
+import shlex
 import shutil
 import struct
 import subprocess
@@ -47,6 +50,7 @@ except ImportError:
     sys.exit('This tool needs Linux.')
 
 NAME = 'zte-full-images'
+HELP = f'https://github.com/suddenBook/{NAME}/blob/main/docs/help.md'
 UPDATER = 'com.zte.zdm'  # ZTE's updater app, on every phone that asks the server used here
 
 # Android's own program for update packages. LineageOS builds it for everybody and keeps it in a public repository.
@@ -73,6 +77,7 @@ PAUSE = 5  # seconds between two questions to ZTE's server
 TRIES = (2, 10, 30)  # seconds to wait before the next try when a connection breaks
 SMALL = 1 << 20  # bytes, more than any message, descriptor or list of properties needs
 STEPS = 30  # versions that may follow one another
+SUPER, SPARSE = b'gDla', b'\x3a\xff\x26\xed'  # how a dump of super (from byte 4096 on) and a sparse image begin
 WITHOUT_TLS = ()  # hosts that may be asked without encryption, only for the tests
 
 
@@ -91,6 +96,10 @@ def say(text='', end='\n', to=None):
 
 class Adb:
     """The phone on the cable, which is only read"""
+
+    name = 'the phone on the cable'
+    proof = 'The packages are signed with a key that the phone trusts.'
+    variants = ({},)  # it knows which one it is
 
     def __init__(self, serial=None):
         self.program = ['adb', *(['-s', serial] if serial else [])]
@@ -133,6 +142,10 @@ class Adb:
             )
         return self.archive(path)
 
+    def certificates(self):
+        """The keys that may sign its updates"""
+        return self.archive('/system/etc/security/otacerts.zip')
+
     def rom(self):
         """A part of the version that only some phones have"""
         return properties(self.shell('cat /system/etc/fota.conf 2>/dev/null', check=False)).get('ROM', '')
@@ -161,27 +174,16 @@ class Adb:
         if not device:
             raise Trouble(f'The phone has no partition {name}.')
         command = self.root(f'dd if={device} bs=1048576 count={-(-size >> 20)} 2>/dev/null')
-        hashed, left, shown = hashlib.sha256(), size, time.monotonic()
-        with (
-            subprocess.Popen(
-                [*self.program, 'exec-out', command],
-                stdin=subprocess.DEVNULL,
-                stdout=subprocess.PIPE,
-                stderr=subprocess.DEVNULL,
-            ) as process,
-            open(path, 'wb') as file,
-        ):
-            while left and (block := process.stdout.read(min(left, SMALL))):
-                file.write(block)
-                hashed.update(block)
-                left -= len(block)
-                if time.monotonic() - shown > 10:
-                    shown = time.monotonic()
-                    say(f'    {(size - left) * 100 // size} %')
-            process.kill()
-        if left:
-            raise Trouble(f'The phone gave only {size - left:,} of {size:,} bytes of {name}.')
-        return hashed.digest()
+        with subprocess.Popen(
+            [*self.program, 'exec-out', command],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.DEVNULL,
+        ) as process:
+            try:
+                return copy(process.stdout, 'The phone', name, size, path)
+            finally:
+                process.kill()
 
     def kept(self):
         """The original boot images that Magisk, KernelSU and KernelSU Next keep when they change them"""
@@ -200,6 +202,16 @@ def properties(text):
     """The properties in the output of getprop, or in a build.prop"""
     lines = (re.match(r'\[(.+?)\]: \[(.*)\]$|([\w.-]+)=(.*)', line.strip()) for line in text.splitlines())
     return {line[1] or line[3]: (line[2] or line[4] or '').strip() for line in lines if line}
+
+
+def at_run_time(found):
+    """Properties from build.prop, with two that a phone puts together only when it starts"""
+    for name, *others in (
+        ('ro.product.device', 'ro.product.vendor.device', 'ro.product.system.device'),
+        ('ro.build.fingerprint', 'ro.vendor.build.fingerprint', 'ro.system.build.fingerprint'),
+    ):
+        found.setdefault(name, next((found[other] for other in others if found.get(other)), ''))
+    return found
 
 
 @dataclasses.dataclass(frozen=True)
@@ -287,21 +299,19 @@ class Login:
         """The login in an updater app"""
         try:
             with zipfile.ZipFile(io.BytesIO(app)) as archive:
-                tree = ElementTree.fromstring(archive.read('assets/tree/tree.xml'))
-                settings = ElementTree.fromstring(archive.read('assets/config/zdm.xml'))
+                tree, settings = (
+                    ElementTree.fromstring(archive.open(name).read(SMALL))
+                    for name in ('assets/tree/tree.xml', 'assets/config/zdm.xml')
+                )
             for node in tree.iter('node'):
                 leaves = {
                     leaf.findtext('name'): (leaf.findtext('value') or '').strip() for leaf in node.findall('leaf')
                 }
                 if leaves.get('AAuthLevel') == 'CLCRED' and leaves.get('AAuthType') == 'HMAC':
                     server = next(s.text for s in settings.iter('string') if s.get('name') == 'server_addr')
-                    return cls(
-                        leaves['AAuthName'],
-                        leaves['AAuthSecret'],
-                        base64.b64decode(leaves['AAuthData']),
-                        server.strip(),
-                    )
-        except (zipfile.BadZipFile, ElementTree.ParseError, KeyError, ValueError, StopIteration, AttributeError):
+                    nonce = base64.b64decode(leaves['AAuthData'])
+                    return cls(leaves['AAuthName'], leaves['AAuthSecret'], nonce, encrypted(server.strip()))
+        except Exception:  # whatever a damaged or strange app does to the parsers
             pass
         raise Trouble('This updater app talks to the server in a way that this tool doesn\'t know.')
 
@@ -559,12 +569,13 @@ def ask(login, phone, wanted=''):
     return Offer.of(load(address)) if address else None, session.model_known
 
 
-def way_to_newest(login, phone, built):
-    """Every package that the server offers, one after the other, with what each says about itself.
+def way_to_newest(login, phones, built):
+    """Every package that the server offers, one after the other, with what each says about itself. The way begins at
+    the first of these phones that the server has something for.
 
     For each version the updater can ask for two kinds of packages. The one for the SD card is complete, but ZTE has it
     only for some phones."""
-    phones, seen, newest = [phone], set(), built
+    seen, newest = set(), built
     for _ in range(STEPS):
         after = []
         for phone in phones:
@@ -582,10 +593,12 @@ def way_to_newest(login, phone, built):
                     say(f'The server also names {package.title}, which is not newer. This tool only goes forward.\n')
                     continue
                 newest = package.time
-                yield offer, package
+                yield phone, offer, package
                 after = phone.after(offer, package.properties) or after
             if after:
                 break
+            if len(phones) > 2:
+                say(f'  nothing for {phone.software}')
         phones = [p for p in after if p.software not in seen]
         if not phones:
             return
@@ -609,9 +622,12 @@ OPENER = urllib.request.build_opener(Redirects)
 
 def encrypted(address):
     """The address with encryption. ZTE's server still names some without, though they work with it too."""
-    parts = urllib.parse.urlsplit(address)
-    if parts.scheme == 'http' and parts.port in (None, 80) and parts.hostname:
-        parts = parts._replace(scheme='https', netloc=parts.hostname)
+    try:
+        parts = urllib.parse.urlsplit(address)
+        if parts.scheme == 'http' and parts.port in (None, 80) and parts.hostname:
+            parts = parts._replace(scheme='https', netloc=parts.hostname)
+    except ValueError:
+        raise Trouble('This is no address: ' + address[:100]) from None
     if parts.scheme != 'https' and parts.hostname not in WITHOUT_TLS:
         raise Trouble('This address has no encryption: ' + address[:100])
     return parts.geturl()
@@ -656,7 +672,26 @@ def part(address, start, end=None):
     return answer
 
 
-class Remote(io.RawIOBase):
+class Readable(io.RawIOBase):
+    """Something of a known size that can be read from any place in it"""
+
+    size = at = 0
+
+    def seekable(self):
+        return True
+
+    def readable(self):
+        return True
+
+    def tell(self):
+        return self.at
+
+    def seek(self, offset, whence=0):
+        self.at = offset + (0, self.at, self.size)[whence]
+        return self.at
+
+
+class Remote(Readable):
     """A file on a server, read in pieces without loading the whole"""
 
     def __init__(self, address):
@@ -675,19 +710,6 @@ class Remote(io.RawIOBase):
                 if wait is None:
                     raise Trouble(f'The package can\'t be read: {fault}') from None
                 time.sleep(wait)
-
-    def seekable(self):
-        return True
-
-    def readable(self):
-        return True
-
-    def tell(self):
-        return self.at
-
-    def seek(self, offset, whence=0):
-        self.at = offset + (0, self.at, self.size)[whence]
-        return self.at
 
     def readinto(self, buffer):
         size = max(min(len(buffer), self.size - self.at), 0)
@@ -927,11 +949,10 @@ def der(data):
 def read_keys(data, source):
     """Modulus and exponent of the RSA keys in an otacerts.zip"""
     keys = []
-    with contextlib.suppress(ValueError, IndexError, zipfile.BadZipFile), zipfile.ZipFile(io.BytesIO(data)) as archive:
+    with contextlib.suppress(Exception), zipfile.ZipFile(io.BytesIO(data)) as archive:  # whatever a damaged file does
         for name in archive.namelist():
-            text = re.search(
-                r'-----BEGIN CERTIFICATE-----(.+?)-----END', archive.read(name).decode(errors='replace'), re.S
-            )
+            text = archive.open(name).read(SMALL).decode(errors='replace')
+            text = re.search(r'-----BEGIN CERTIFICATE-----(.+?)-----END', text, re.S)
             if not text:
                 continue
             inside = der(der(der(base64.b64decode(text[1]))[0][1])[0][1])
@@ -940,7 +961,7 @@ def read_keys(data, source):
             if der(algorithm[1])[0][1] == bytes.fromhex('2a864886f70d010101'):
                 keys.append(tuple(int.from_bytes(n, 'big') for _, n in der(der(key[1][1:])[0][1])))
     if not keys:
-        raise Trouble(f'{source} has no certificate for updates that this tool can read.')
+        raise Trouble(f'This tool finds no certificate for updates in {source}.')
     return sorted(keys)
 
 
@@ -1002,7 +1023,369 @@ def hash_of(path, size=None):
 
 
 # ----------------------------------------------------------------------------------------------------------------------
+# Files inside images: as much of super, ext4 and EROFS as it takes to read a few files without root and other programs
+
+
+class Piece(Readable):
+    """A partition in a dump of super, where it can lie in several places. Each is given with its size."""
+
+    def __init__(self, image, places):
+        self.image, self.places, self.size = image, places, sum(size for _, size in places)
+
+    def readinto(self, buffer):
+        begin = 0
+        for place, size in self.places:
+            if self.at < begin + size:
+                self.image.seek(place + self.at - begin)
+                data = self.image.read(min(len(buffer), begin + size - self.at))
+                buffer[: len(data)] = data
+                self.at += len(data)
+                return len(data)
+            begin += size
+        return 0
+
+
+def partitions_in(image):
+    """Names and pieces of the partitions in a dump of super, nothing if it is another image. Android describes the
+    format in system/core/fs_mgr/liblp/include/liblp/metadata_format.h. Each slot has a list of its own. The one of the
+    slot that doesn't run can be out of date, so a name can come twice, and what it stands for has to be checked. What
+    belongs to one single phone is left out."""
+    image.seek(4096)
+    head = image.read(52)
+    if not head.startswith(SUPER):
+        return
+
+    def intact(data, at):
+        """Whether data has the checksum that it holds itself, counted with zeros in its place"""
+        return digest_of(data[:at] + bytes(32) + data[at + 32 :]) == data[at : at + 32]
+
+    try:
+        most, slots = struct.unpack_from('<II', head, 40)
+        if not intact(head, 8) or most > SMALL or slots > 8:
+            raise ValueError
+        for slot in range(slots):
+            image.seek(12288 + slot * most)
+            data = image.read(most)
+            if data[:4] != b'0PLA':
+                continue
+            tables, size = struct.unpack_from('<I32xI', data, 8)
+            if not intact(data[:tables], 12) or digest_of(data[tables : tables + size]) != data[48:80]:
+                raise ValueError
+            (names, count, step), (extents, _, width) = struct.iter_unpack('<III', data[80:104])
+            for at in range(tables + names, tables + names + count * step, step):
+                name, first, many = struct.unpack_from('<36s4xII', data, at)
+                name = name.rstrip(b'\0').decode()
+                rows = range(tables + extents + first * width, tables + extents + (first + many) * width, width)
+                found = [struct.unpack_from('<QIQI', data, row) for row in rows]
+                usual = found and not any(kind or device or sector >> 48 for _, kind, sector, device in found)
+                if usual and not PERSONAL.fullmatch(name):
+                    yield name, Piece(image, [(sector * 512, sectors * 512) for sectors, _, sector, _ in found])
+    except (ValueError, struct.error):
+        raise Trouble(f'The list of the partitions in {image.name} is damaged.') from None
+
+
+class Filesystem:
+    """The files in an image. A node is the number that a file or a folder has in it."""
+
+    def __init__(self, image):
+        self.image = image
+
+    @staticmethod
+    def of(image):
+        """The filesystem in an image, None if it is none that this tool knows"""
+        image.seek(1024)
+        head = image.read(1024)
+        if head.startswith(b'\xe2\xe1\xf5\xe0'):
+            return Erofs(image, head)
+        return Ext4(image, head) if head[56:58] == b'\x53\xef' else None
+
+    def at(self, place, size):
+        if size > 1 << 30:
+            raise ValueError('too large')
+        self.image.seek(place)
+        data = self.image.read(size)
+        if len(data) != size:
+            raise ValueError('cut off')
+        return data
+
+    def find(self, path):
+        node = self.root
+        for name in path.split('/')[1:]:
+            node = None if node is None else self.folder(node).get(name)
+        return node
+
+    def read(self, path):
+        """What is in a file, None if there is no such file"""
+        node = self.find(path)
+        return None if node is None else self.content(node)
+
+    def names(self, path):
+        """What is in a folder, nothing if there is no such folder"""
+        node = self.find(path)
+        return [] if node is None else sorted(self.folder(node).keys() - {'.', '..'})
+
+
+class Ext4(Filesystem):
+    """https://docs.kernel.org/filesystems/ext4/"""
+
+    root = 2
+
+    def __init__(self, image, head):
+        super().__init__(image)
+        first, shift, self.per_group = struct.unpack_from('<II12xI', head, 20)
+        self.block, self.groups = 1024 << shift, (first + 1) * (1024 << shift)
+        self.size, self.wide = struct.unpack_from('<H', head, 88)[0], head[96] >> 7
+        self.step = struct.unpack_from('<H', head, 254)[0] if self.wide else 32
+
+    def content(self, node):
+        group, index = divmod(node - 1, self.per_group)
+        about = self.at(self.groups + group * self.step, self.step)
+        table = int.from_bytes(about[8:12] + about[40:44] * self.wide, 'little')
+        about = self.at(table * self.block + index * self.size, 128)
+        size = int.from_bytes(about[4:8] + about[108:112], 'little')
+        if not about[34] & 8 or size > 1 << 30:
+            raise ValueError('a file without extents, or a very large one')
+        data, trees, seen = bytearray(size), [about[40:100]], set()
+        while trees:
+            tree = trees.pop()
+            count, depth = struct.unpack_from('<2xH2xH', tree)
+            for i in range(12, 12 + count * 12, 12):
+                if depth:
+                    low, high = struct.unpack_from('<4xIH', tree, i)
+                    if (high, low) in seen:
+                        raise ValueError('a list that leads back to itself')
+                    seen.add((high, low))
+                    trees.append(self.at((high << 32 | low) * self.block, self.block))
+                    continue
+                begin, blocks, high, low = struct.unpack_from('<IHHI', tree, i)
+                if blocks <= 1 << 15:  # more stand for room that nothing was written to
+                    begin, blocks = begin * self.block, blocks * self.block
+                    data[begin : begin + blocks] = self.at((high << 32 | low) * self.block, blocks)
+        return bytes(data[:size])
+
+    def folder(self, node):
+        data, at, found = self.content(node), 0, {}
+        while at < len(data):
+            node, step, size = struct.unpack_from('<IHB', data, at)
+            if step < 8:
+                raise ValueError('not a folder')
+            if node:
+                found[data[at + 8 : at + 8 + size].decode()] = node
+            at += step
+        return found
+
+
+class Erofs(Filesystem):
+    """https://docs.kernel.org/filesystems/erofs.html, with files that are packed with LZ4 or not at all"""
+
+    def __init__(self, image, head):
+        super().__init__(image)
+        self.block = 1 << head[12]
+        self.root, nodes = struct.unpack_from('<H24xI', head, 14)
+        self.nodes = nodes * self.block
+
+    def content(self, node):
+        at = self.nodes + node * 32
+        about = self.at(at, 32)
+        form, marks = struct.unpack_from('<HH', about)
+        kind, long = form >> 1 & 7, form & 1
+        size = int.from_bytes(about[8 : 16 if long else 12], 'little')
+        at += (64 if long else 32) + (8 + marks * 4 if marks else 0)
+        if kind in (1, 3):
+            return self.unpack(at + 7 & ~7, size, short=kind == 3)
+        if kind not in (0, 2):
+            raise ValueError('a file of an unknown kind')
+        # With kind 2, what doesn't fill a block lies right behind the node
+        whole = size if kind == 0 or not size else (size - 1) // self.block * self.block
+        place = int.from_bytes(about[16:20], 'little') * self.block if whole else 0
+        return self.at(place, whole) + self.at(at, size - whole)
+
+    def folder(self, node):
+        data, found = self.content(node), {}
+        for start in range(0, len(data), self.block):
+            block = data[start : start + self.block]
+            first = struct.unpack_from('<H', block, 8)[0]
+            entries = [struct.unpack_from('<QH', block, i) for i in range(0, first, 12)]
+            for (node, begin), (_, end) in itertools.pairwise([*entries, (0, len(block))]):
+                found[block[begin:end].rstrip(b'\0').decode()] = node
+        return found
+
+    def unpack(self, at, size, short):
+        """A packed file. An index says for each of its blocks whether a pack begins in it, where, and in which block of
+        the image the pack lies."""
+        advice, packing, larger = struct.unpack('<4xHBB', self.at(at, 8))
+        if advice > 7 or packing or larger or self.block != 4096 or size > 1 << 30:
+            raise ValueError('a file that is packed in an unknown way')
+        count, packs = -(-size // self.block), []
+        for i, (kind, low, place) in enumerate(
+            self.short_index(at + 8, count, advice) if short else self.long_index(at + 16, count)
+        ):
+            if kind != 2:
+                packs.append([i * self.block + low, kind, place, 1])
+            elif low & 2048 and advice & 6:
+                packs[-1][3] = low & 2047  # the pack takes more than one block
+        data = bytearray()
+        for (begin, kind, place, blocks), (end, *_) in itertools.pairwise([*packs, (size,)]):
+            if begin < end:  # an empty one can stand at the end, without a block of its own
+                pack = self.at(place * self.block, blocks * self.block)
+                data += unpack_lz4(pack.lstrip(b'\0'), end - begin) if kind else pack[: end - begin]
+        if len(data) != size:
+            raise ValueError('cut off')
+        return bytes(data)
+
+    def long_index(self, at, count):
+        for kind, low, place in struct.iter_unpack('<HHI', self.at(at, count * 8)):
+            yield kind & 3, place & 0xFFFF if kind & 3 == 2 else low, place
+
+    def short_index(self, at, count, advice):
+        """Pairs of 16 bits, or if there are enough of them groups of 16 with 14 bits. Each pair or group ends with the
+        place that the packs in it are counted from."""
+        done, pairs = 0, (32 - at % 32) // 4 % 8
+        grouped = max(count - pairs, 0) // 16 * 16 if advice & 1 else 0
+        while done < count:
+            many, bits, length = (16, 14, 32) if pairs <= done < pairs + grouped else (2, 16, 8)
+            data = self.at(at, length)
+            entries, place = int.from_bytes(data[:-4], 'little'), int.from_bytes(data[-4:], 'little')
+            step = not advice & 6
+            for i in range(many):
+                kind, low = entries >> bits * i + 12 & 3, entries >> bits * i & 4095
+                if kind != 2:
+                    place, step = place + step, 1
+                elif low & 2048 and advice & 6:
+                    place, step = place + (low & 2047), 0
+                if done + i < count:
+                    yield kind, low, place
+            done, at = done + many, at + length
+
+
+def unpack_lz4(data, size):
+    """https://github.com/lz4/lz4/blob/dev/doc/lz4_Block_format.md"""
+    out, at = bytearray(), 0
+
+    def number(begun):
+        """If its four bits are full, a number goes on in the next bytes"""
+        nonlocal at
+        more = 255 * (begun == 15)
+        while more == 255:
+            more, at = data[at], at + 1
+            begun += more
+        return begun
+
+    while len(out) < size:
+        both, at = data[at], at + 1
+        new = number(both >> 4)
+        out += data[at : at + new]
+        at += new
+        if len(out) < size:
+            back, at = data[at] | data[at + 1] << 8, at + 2
+            again = number(both & 15) + 4
+            begin = len(out) - back
+            if not 0 <= begin < len(out):
+                raise ValueError('damaged')
+            piece = out[begin : begin + again]
+            out += (piece * -(-again // len(piece)))[:again]
+    return bytes(out[:size])
+
+
+class Base:
+    """The images of a version, which say what the phone says otherwise. Only which of the sales variants the phone was,
+    they don't know."""
+
+    def __init__(self, path, system):
+        def read(name):
+            return properties((system.read(name) or b'').decode(errors='replace'))
+
+        self.name = path
+        self.proof = (
+            f'Who signed the packages and which phone they are for was only compared with {path}, not with a phone. If '
+            'you don\'t trust this file, don\'t trust these images.'
+        )
+        self.properties = read('/system/build.prop')
+        self.build = self.properties.get('ro.build.version.incremental', '')
+        folder = '/system/carrier/projects'
+        self.variants = [read(f'{folder}/{name}/prop_fixed.txt') for name in system.names(folder)] or [{}]
+        # Those with the same version as the image itself come first, because the others were made for another one
+        name, shown = 'ro.build.display.id', self.properties.get('ro.build.display.id', '')
+        self.variants.sort(key=lambda variant: -len(os.path.commonprefix([variant.get(name, shown), shown])))
+        self.keys = system.read('/system/etc/security/otacerts.zip') or b''
+        self.rom_part = read('/system/etc/fota.conf').get('ROM', '')
+        self.app = next(self.updaters(system), None)
+
+    @staticmethod
+    def updaters(system):
+        """The apps that are ZTE's updater by the name in their manifest. Shops have a second one with another name."""
+        package = b'\x0b\0' + UPDATER.encode('utf-16-le') + b'\0\0'
+        for folder in ('/system/priv-app', '/system/app'):
+            for name in system.names(folder):
+                if re.search('(?<!re)dm', name, re.I):  # some are very large, but none of those is called like this
+                    for file in system.names(f'{folder}/{name}'):
+                        with contextlib.suppress(Exception):  # whatever another file does to the parser
+                            app = system.read(f'{folder}/{name}/{file}')
+                            with zipfile.ZipFile(io.BytesIO(app)) as archive:
+                                if package in archive.open('AndroidManifest.xml').read(SMALL):
+                                    yield app
+
+    @classmethod
+    def of(cls, places):
+        """The version that the images in these places are from. A dump can also hold a part of an older one, or a list
+        in super that is out of date and shows the same system without its end."""
+        found, vendor, strange = [], {}, ''
+        for path in files_in(places):
+            with open(path, 'rb') as image:
+                for part in (image, *(io.BufferedReader(piece) for _, piece in partitions_in(image))):
+                    try:
+                        files = Filesystem.of(part)
+                        if files and files.find('/system/build.prop') is not None:
+                            found.append(cls(path, files))
+                        elif files and (text := files.read('/build.prop')):
+                            vendor = {**properties(text.decode(errors='replace')), **vendor}
+                    except Exception as fault:  # whatever a damaged or strange image does to the parsers
+                        strange += f' {path} can\'t be read ({type(fault).__name__}: {fault}).'
+        if not found or not vendor:
+            raise Trouble(
+                f'There is no image of {"vendor" if found else "system"} in {" or ".join(map(str, places))} that this '
+                f'tool can read, to say which version this is.{strange}{sparse(places)}'
+            )
+        base = max(found, key=lambda base: (built(base.properties), bool(base.app), bool(base.keys)))
+        if any(other.build != base.build for other in found):
+            say(
+                f'There is more than one version of system in {" or ".join(map(str, places))}. The newest counts, ',
+                end='',
+            )
+            say(f'build {base.build}, out of {base.name}.')
+        base.properties = at_run_time({**vendor, **base.properties})
+        return base
+
+    def updater(self):
+        if not self.app:
+            raise Trouble(f'{self.name} doesn\'t have {UPDATER} where this tool looks for it. --updater names the app.')
+        return self.app
+
+    def certificates(self):
+        return self.keys
+
+    def rom(self):
+        return self.rom_part
+
+
+# ----------------------------------------------------------------------------------------------------------------------
 # Images
+
+
+def copy(source, whose, name, size, path):
+    """Writes the first bytes of a partition into a file and returns their checksum"""
+    hashed, left, shown = hashlib.sha256(), size, time.monotonic()
+    with open(path, 'wb') as file:
+        while left and (block := source.read(min(left, SMALL))):
+            file.write(block)
+            hashed.update(block)
+            left -= len(block)
+            if time.monotonic() - shown > 10:
+                shown = time.monotonic()
+                say(f'    {(size - left) * 100 // size} %')
+    if left:
+        raise Trouble(f'{whose} gave only {size - left:,} of {size:,} bytes of {name}.')
+    return hashed.digest()
 
 
 def in_order(packages):
@@ -1020,10 +1403,14 @@ def old_image(partition, places):
     """The image that a package is put onto. It is known by the checksum that the package names, so the file may have
     any name. Those with a fitting one are looked at first."""
     size, checksum = partition.old
-    files = [f for f in files_in(places) if f.stat().st_size >= size]
-    names = {partition.name + slot for slot in ('', '_a', '_b')}
-    files.sort(key=lambda f: (f.stem not in names, f.stat().st_size))
+    files = [f for f in files_in(places) if f.stat().st_size >= size and not has(f, SUPER, 4096)]
+    files.sort(key=lambda f: (f.stem not in named(partition), f.stat().st_size))
     return next((f for f in files if hash_of(f, size) == checksum), None)
+
+
+def named(partition):
+    """What a partition can be called, with and without its slot"""
+    return {partition.name + slot for slot in ('', '_a', '_b')}
 
 
 def files_in(places):
@@ -1033,22 +1420,41 @@ def files_in(places):
     return [f for f in files if f.is_file() and not PERSONAL.fullmatch(f.stem)]
 
 
+def has(path, mark, at=0):
+    """Whether a file has this mark at this place"""
+    with open(path, 'rb') as file:
+        file.seek(at)
+        return file.read(len(mark)) == mark
+
+
+def sparse(places):
+    """A hint if there is an image that has to be unpacked first"""
+    path = next((f for f in files_in(places) if has(f, SPARSE)), None)
+    return f' {path} is a sparse image, simg2img turns it into a plain one.' if path else ''
+
+
 def old_images(package, wanted, own, given, into, adb=None):
     """All images that a package is put onto, by name: from the tool's own folders, from the places that the user has
     given, or read from the phone. An image with another checksum than the package names is never used."""
-    found, missing = {}, []
-    for partition in sorted((p for p in wanted if p.old), key=lambda p: p.old):
-        if path := old_image(partition, [*own, *given]):
-            found[partition.name] = path
-        else:
-            missing.append(partition)
+    olds = sorted((p for p in wanted if p.old), key=lambda p: p.old)
+    found = {p.name: path for p in olds if (path := old_image(p, [*own, *given]))}
+    missing = [p for p in olds if p.name not in found]
     if not missing:
         return found
-    build = ' or '.join(package.needs)
+    folder, inside = taken_folder(into, package.needs[0]), {name for _, name, _ in in_super(given)}
+    # What isn't anywhere has to be said before the large images are copied out of super
+    absent = [p for p in missing if adb is None and not named(p) & inside]
+    if not absent:
+        found.update({p.name: path for p in missing if (path := from_super(p, given, folder))})
+        absent = [p for p in missing if p.name not in found]
+    if not absent:
+        return found
+    missing, build = absent, ' or '.join(package.needs)
     names = ', '.join(p.name for p in missing[:5]) + ' and others' * (len(missing) > 5)
     reason = f'There is no image of {names} from build {build}{" in " * bool(given)}{" or ".join(map(str, given))}.'
-    if sparse := next((f for f in files_in(given) if is_sparse(f)), None):
-        reason += f' {sparse} is a sparse image, simg2img turns it into a plain one.'
+    reason += sparse(given)
+    if folder.is_dir():
+        reason += f' What was found until now is in {folder}, for the next try.'
     if adb is None:
         raise Trouble(reason)
     try:
@@ -1060,7 +1466,7 @@ def old_images(package, wanted, own, given, into, adb=None):
         ) from None
     if phone.build not in package.needs:
         raise Trouble(f'{reason} The phone runs build {phone.build}, and no package here leads from there on.')
-    folder = from_phone_folder(into, phone.build)
+    folder = taken_folder(into, phone.build)
     folder.mkdir(parents=True, exist_ok=True)
     room(folder, sum(p.old[0] for p in missing))
     say(f'Reading {len(missing)} partitions from the phone into {folder}')
@@ -1069,16 +1475,35 @@ def old_images(package, wanted, own, given, into, adb=None):
     return found
 
 
-def from_phone_folder(into, build):
-    """The folder for what is read from the phone. This is no backup, so neither the folder nor the files in it are
-    called like finished images: of each partition only as much is read as the package needs, and the image can be
-    longer."""
-    return into / f'{build}.from-phone'
+def taken_folder(into, build):
+    """The folder for what is read from the phone or taken out of super. This is no backup, so neither the folder nor
+    the files in it are called like finished images: of each partition there is only as much as the package needs, and
+    the image can be longer."""
+    return into / f'{build}.taken'
 
 
-def is_sparse(path):
-    with open(path, 'rb') as file:
-        return file.read(4) == b'\x3a\xff\x26\xed'
+def in_super(places):
+    """All partitions in dumps of super, each with the file that it lies in and its name"""
+    for path in files_in(places):
+        with open(path, 'rb') as image:
+            for name, piece in partitions_in(image):
+                yield path, name, piece
+
+
+def from_super(partition, places, folder):
+    """Takes the image of a partition out of a dump of super, None if none holds it"""
+    size, checksum = partition.old
+    for path, name, piece in in_super(places):
+        if name not in named(partition) or piece.size < size:
+            continue
+        folder.mkdir(parents=True, exist_ok=True)
+        room(folder, size)
+        say(f'Taking {name}, {size:,} bytes, out of {path}')
+        begun = folder / f'{partition.name}.part'
+        if copy(piece, path, name, size, begun) == checksum:
+            return begun.rename(begun.with_suffix('.cut'))
+        begun.unlink()
+    return None
 
 
 def from_phone(phone, partition, folder, given):
@@ -1213,35 +1638,78 @@ def alone(folder):
         os.close(place)
 
 
-def who_asks(options, adb):
-    """The phone, its login and its properties, from the options, and from the phone on the cable for the rest"""
+def dump_in(options):
+    """The images that the user has named, if system and vendor are among them. Then they say which version it is and
+    who may sign the packages, and no phone is asked for anything."""
+    if not options.images:
+        return None
+    try:
+        return Base.of(options.images)
+    except Trouble as trouble:
+        if options.run is not build:  # it can read from the phone what isn't there
+            raise
+        say(f'{trouble} So the phone on the cable is asked.\n')
+        return None
+
+
+def to_compare(options, known):
+    """Name and properties of the phone that the packages have to fit: the saved ones, if there are some, those in the
+    images, or those of the phone on the cable"""
+    if getattr(options, 'props', None):
+        return ' and '.join(map(str, options.props)), at_run_time(saved(options.props))
+    source = reach(known)
+    return (source.name, source.properties) if source else ('', {})
+
+
+def saved(paths):
+    return properties('\n'.join(path.read_text(errors='replace') for path in paths))
+
+
+def who_asks(options, known):
+    """The phone, its login and its properties, from the options, and from the images or the phone for the rest. For
+    images it can be one phone for each sales variant."""
+    rom, variants = '', [{}]
     if options.props:
-        found, rom = properties('\n'.join(path.read_text(errors='replace') for path in options.props)), ''
+        found = saved(options.props)
     elif options.model and options.software:
-        found, rom = {}, ''
+        found = {}
     else:
-        found, rom = adb().properties, adb().rom()
-    phone = Phone.of(found, rom) if found else Phone('ZTE', options.model, '')
+        found, rom, variants = known().properties, known().rom(), known().variants
+    phones = [Phone.of({**found, **v}, rom) if found else Phone('ZTE', options.model, '') for v in variants]
     said = {name: value for name in ('model', 'maker') if (value := getattr(options, name))}
     if options.software:
         # The updater may have put a wish behind the version, on a rooted phone always the one for a complete package
         whole = re.sub('(_SDCARD|_SWITCH|_TurnOffPolling)+$', '', options.software)
         said.update(shown=whole, internal='', rest='')
-    login = Login.of(options.updater.read_bytes() if options.updater else adb().updater())
+    login = Login.of(options.updater.read_bytes() if options.updater else known().updater())
     # Phones for some regions name another server than the updater does
     server = options.server or found.get('ro.vendor.feature.zte_feature_fota_server', '')
     if options.server or re.fullmatch(r'https://\w+\.ztems\.com/zxmdmp/dm', server):
         login = dataclasses.replace(login, server=server)
-    return dataclasses.replace(phone, **said), login, found
+    elif options.images and not (urllib.parse.urlsplit(login.server).hostname or '').endswith('.ztems.com'):
+        raise Trouble(f'This updater app asks {login.server}, which is no server of ZTE. Is it genuine?')
+    return list(dict.fromkeys(dataclasses.replace(phone, **said) for phone in phones)), login, found
 
 
-def look(options, adb):
-    """Asks for the way to the newest version and prints it"""
-    phone, login, found = who_asks(options, adb)
-    host = urllib.parse.urlsplit(login.server).hostname
-    say(f'Asking {host} for {phone.maker} {phone.model} with version {phone.software}. This takes a minute or two.\n')
-    offers = []
-    for offer, package in way_to_newest(login, phone, built(found)):
+def look(options, known):
+    """Asks for the way to the newest version and prints it. Returns the offers, and which of several versions it was
+    that the server knew."""
+    phones, login, found = who_asks(options, known)
+    one, many = phones[0], len(phones)
+    say(f'Asking {urllib.parse.urlsplit(login.server).hostname} for {one.maker} {one.model}', end='')
+    if many == 1:
+        say(f' with version {one.software}. This takes a minute or two.\n')
+    else:
+        say(
+            f'. These images serve {many} sales variants, for countries or network operators, and don\'t say which one '
+            'the phone was. So the server is asked for one after the other, until it has an update. Any of them will '
+            f'do, because the images are the same. This takes up to {many * 2 * (PAUSE + 2) // 60 + 1} minutes.\n'
+        )
+    offers, matching = [], ''
+    for phone, offer, package in way_to_newest(login, phones, built(found)):
+        if many > 1 and not offers:
+            matching = phone.software
+            say(f'  found for {matching}\n')
         version = offer.version or package.properties.get('ro.build.display.id', 'Unknown version')
         kind = 'complete' if package.complete else 'incremental, for build ' + (' or '.join(package.needs) or 'unknown')
         say(f'{version}, {package.title}')
@@ -1252,49 +1720,58 @@ def look(options, adb):
     if not offers:
         say(
             'The server knows this model, but names no update for exactly this version. Either it is the newest one, '
-            'or the server wants to know something that this tool doesn\'t send: see "If it stops" in the README.'
+            f'or the server wants to know something that this tool doesn\'t send: see {HELP}#if-it-stops'
         )
-    return offers
+    return offers, matching
 
 
 def built(found):
     """When the version with these properties was built, in seconds since 1970"""
     date = found.get('ro.build.date.utc', '')
-    return int(date) if date.isdecimal() else 0
+    return int(date) if date.isdecimal() and len(date) < 20 else 0
 
 
-def check(options, adb):
-    return 0 if look(options, adb) else 3
+def check(options, known, _):
+    offers, version = look(options, known)
+    if not offers:
+        return 3
+    if len(offers) > 1:
+        say(f'These {len(offers)} packages belong together, each leads one version further.')
+    next_step('download', options, *(['--software', version] if version else []))
+    return 0
 
 
-def reach(adb):
-    """The phone, or None if there is none on the cable"""
+def reach(known):
+    """The phone or the images of its version, None if there is neither"""
     with contextlib.suppress(Trouble):
-        return adb()
+        return known()
 
 
-def suits(package, phone):
-    """Stops if a package is not for the phone on the cable, or leads back to an older version"""
-    device = phone.properties.get('ro.product.device', '') if phone else ''
+def suits(package, name, mine):
+    """Stops if a package is not for the phone with this name and these properties, or leads back to an older version"""
+    device = mine.get('ro.product.device', '')
     if device and package.devices and device not in package.devices:
         made_for = ', '.join(package.devices)
-        raise Trouble(f'{package.title} is made for {made_for}, but the phone on the cable is {device}.')
-    if package.leads_back(built(phone.properties) if phone else 0):
+        raise Trouble(f'{package.title} is made for {made_for}, but {name} is {device}.')
+    if package.leads_back(built(mine)):
         raise Trouble(f'{package.title} leads back to an older version. This tool only goes forward.')
 
 
-def other_region(package, phone):
+def other_region(package, name, mine):
     """A warning if a package is for another product than the phone. That can be another region of the same model. It is
     no reason to stop, because some people change these names on a rooted phone."""
-    mine = phone.properties.get('ro.build.fingerprint', '').partition(':')[0] if phone else ''
-    if not mine or not package.product or mine == package.product:
+    product = mine.get('ro.build.fingerprint', '').partition(':')[0]
+    if not product or not package.product:
+        return ['Nothing here says which phone you have. Make sure yourself that it is the one that is named above.']
+    if product == package.product:
         return []
-    return [f'CAREFUL: these images are made for {package.product}, but the phone is {mine}. Is it another region?']
+    return [f'CAREFUL: these images are made for {package.product}, but {name} is {product}. Is it another region?']
 
 
-def certificates(options, adb, folder):
+def certificates(options, known, folder):
     """The keys that may sign the phone's updates, None if nobody wants to know, and in words what a signature then
-    proves. The phone itself knows best: a file beside the packages may have come from the same place as they did."""
+    proves. The phone itself knows best, or its images: a file beside the packages may have come from the same place as
+    they did. So only a phone leaves such a file there."""
     if options.unsigned:
         return None, 'Nobody has checked who signed the packages.'
     if options.certificates:
@@ -1302,7 +1779,8 @@ def certificates(options, adb, folder):
         return keys, f'The packages are signed with a key from {options.certificates}.'
     kept = folder / 'otacerts.zip'
     try:
-        data = adb().archive('/system/etc/security/otacerts.zip')
+        source = known()
+        data = source.certificates()
     except Trouble as trouble:
         if not kept.is_file():
             raise Trouble(
@@ -1315,24 +1793,31 @@ def certificates(options, adb, folder):
             f'The packages are signed with a key from {kept}. No phone has confirmed this file now, so trust it only '
             'if it is from your own phone.'
         )
-    keys = read_keys(data, 'The phone')
-    if not kept.exists():
+    keys = read_keys(data, source.name)
+    if kept.exists():
+        if read_keys(kept.read_bytes(), kept) != keys:
+            raise Trouble(f'{kept} is not from {source.name}. Take a folder of its own for each phone.')
+    elif isinstance(source, Adb):
         kept.write_bytes(data)
-    elif read_keys(kept.read_bytes(), kept) != keys:
-        raise Trouble(f'{kept} is not from the phone on the cable. Take a folder of its own for each phone.')
-    return keys, 'The packages are signed with a key that the phone trusts.'
+    return keys, source.proof
 
 
-def download(options, adb):
+def next_step(command, options, *more):
+    """The command that comes now, ready to be copied"""
+    words = [command, *more, *(word for place in options.images for word in ('--images', str(place)))]
+    say(f'\nNext: python3 {NAME}.py ' + ' '.join(map(shlex.quote, words)))
+
+
+def download(options, known, _):
     options.into.mkdir(parents=True, exist_ok=True)
-    keys, _ = certificates(options, adb, options.into)
+    keys, _ = certificates(options, known, options.into)
     offers = [Offer.at(address) for address in options.addresses]
     if not offers:
-        offers = look(options, adb)
+        offers, _ = look(options, known)
         way = in_order([package for _, package in offers]) if offers else []
         offers = [(offer, package) for offer, package in offers if package in way]
     for _, package in offers:
-        suits(package, reach(adb))
+        suits(package, *to_compare(options, known))
     for offer, _ in offers:
         path = options.into / f'{offer.name}.zip'
         if path.exists():
@@ -1344,18 +1829,19 @@ def download(options, adb):
         if not proven(begun, keys):
             wrong = path.with_suffix('.wrong')
             begun.rename(wrong)
-            raise Trouble(f'The package is damaged, or nobody whom the phone trusts has signed it. It is {wrong} now.')
+            raise Trouble(
+                'The package is damaged, or not signed by somebody who may sign updates for this phone. It is '
+                f'{wrong} now.'
+            )
         begun.rename(path)
-        say('  complete, signature ' + ('not checked' if keys is None else 'right'))
+        say('  complete, signature ' + ('not checked' if keys is None else 'checked'))
     if not offers:
         return 3
-    say(f'\nNext: {NAME}.py build')
+    next_step('build', options, *([str(options.into)] if options.into != Path('packages') else []))
     return 0
 
 
-def build(options, adb):
-    if absent := next((path for path in options.images if not path.exists()), None):
-        raise Trouble(f'{absent} doesn\'t exist.')
+def build(options, known, adb):
     files = [f for f in files_in(options.packages) if f.suffix == '.zip' and f.name != 'otacerts.zip']
     if not files:
         raise Trouble(f'There is no package in {options.packages[0]}. Load them first, with the command download.')
@@ -1364,7 +1850,9 @@ def build(options, adb):
     for package in packages:
         if package not in way:
             say(f'Not used, because it doesn\'t lead to {way[-1].title}: {package.place}, {package.title}')
-    suits(way[-1], reach(adb))
+    name, mine = to_compare(options, known)
+    suits(way[-1], name, mine)
+    notes = other_region(way[-1], name, mine)
     only = {name for names in options.only for name in names.split(',')}
     for name in only:
         if PERSONAL.fullmatch(name):
@@ -1379,17 +1867,31 @@ def build(options, adb):
 
     def own(package):
         """The tool's own folders with images of the version that a package needs"""
-        return [f for b in package.needs for f in (options.into / b, from_phone_folder(options.into, b)) if f.is_dir()]
+        return [f for b in package.needs for f in (options.into / b, taken_folder(options.into, b)) if f.is_dir()]
 
-    # The way begins at the newest version of which there are images already, otherwise at the one that the phone runs.
-    # The smallest images are enough to tell, because vbmeta is among them, which is another one in every version.
-    def there(package, wanted):
-        needed = sorted((p for p in wanted if p.old), key=lambda p: p.old)[:10]
-        return package.complete or needed and all(old_image(p, [*own(package), *options.images]) for p in needed)
+    def newest(places):
+        """The last step whose old images are there. The smallest are enough to tell, because vbmeta is among them,
+        which is another one in every version."""
+        for i, (package, wanted) in reversed([*enumerate(steps)]):
+            needed = sorted((p for p in wanted if p.old), key=lambda p: p.old)[:10]
+            if needed and all(old_image(p, [*own(package), *places]) for p in needed):
+                return i
+        return None
 
-    start = next((i for i in reversed(range(len(steps))) if there(*steps[i])), None)
-    if start is None and (phone := reach(adb)):
-        start = next((i for i, package in enumerate(way) if phone.build in package.needs), None)
+    def present(source):
+        """The step that begins at the version that the dump or the phone says it is"""
+        return next((i for i, package in enumerate(way) if source and source.build in package.needs), None)
+
+    # The way begins at the newest version that this tool has made already, otherwise at that of the dump. This one says
+    # it itself, because the small images in it can be newer, if an update was waiting for the phone's next start. A
+    # complete package at the beginning needs neither dump nor phone.
+    start = newest([])
+    if start is None and adb is None and not way[0].complete:
+        start = present(known())
+    if start is None:
+        start = newest(options.images)
+    if start is None and not way[0].complete:
+        start = present(reach(known))
     steps = steps[start or 0 :]
     for package, wanted in steps:
         folder = options.into / package.build
@@ -1401,19 +1903,19 @@ def build(options, adb):
                 + '. Move it away to make it again.'
             )
 
-    keys, proof = certificates(options, adb, Path(way[0].place).parent)
+    keys, proof = certificates(options, known, Path(way[0].place).parent)
     for package in way:
         if not proven(package.place, keys):
-            raise Trouble(f'{package.place} is damaged, or nobody whom the phone trusts has signed it.')
+            raise Trouble(f'{package.place} is damaged, or not signed by somebody who may sign updates for this phone.')
     if not options.extractor and any(p.newest_kind > EXTRACTOR_KINDS for _, wanted in steps for p in wanted):
         raise Trouble(
             'These packages hold data of a kind that LineageOS\'s ota_extractor doesn\'t know yet. Build a newer one '
             'from Android\'s source and name it with --extractor.'
         )
     extractor = find_extractor(options.extractor)
-    before, notes = None, other_region(way[-1], reach(adb))
+    before = None
     for count, (package, wanted) in enumerate(steps, len(way) - len(steps)):
-        reading = [from_phone_folder(options.into, build) for build in package.needs]
+        reading = [taken_folder(options.into, build) for build in package.needs]
         read_before = files_in(reading)
         old = old_images(package, wanted, own(package), options.images, options.into, adb if before is None else None)
         # What the packages before have named and this one doesn't
@@ -1450,7 +1952,7 @@ def untouched(partitions, folders):
 
 
 def clear(folders, before):
-    """Deletes what this run has read from the phone, but nothing that was there before"""
+    """Deletes what this run has read from the phone or taken out of super, but nothing that was there before"""
     for path in set(files_in(folders)) - set(before):
         path.unlink()
     for folder in folders:
@@ -1461,16 +1963,17 @@ def clear(folders, before):
 def report(package, folder, proof, notes):
     """What there is now, and what it is not"""
     count, shown = len(list(folder.glob('*.img'))), package.properties.get('ro.build.display.id', 'version unknown')
-    say(f'\n{folder} holds {count} images for {package.product or "an unknown phone"}: {shown},', end=' ')
-    say(f'{package.title}, security patch level {package.patch_level}.')
-    say(f'Each has the checksum that the package names. {proof}')
+    say(f'\n{folder} holds {count} images of {package.title} for {package.product or "an unknown phone"},', end=' ')
+    say(f'security patch level {package.patch_level}.')
+    say(f'The settings of a phone call this version {shown}, or by a similar name for its sales variant.')
+    say(f'Each image has the checksum that the package names. {proof}')
     if left := [p.name for p in package.partitions if PERSONAL.fullmatch(p.name)]:
         notes.append(f'Left out, because they belong to one single phone: {", ".join(left)}.')
     for text in notes:
         say(text)
     say(
-        'This is the newest version that these packages lead to. Nothing was written to the phone. Before you flash '
-        'any of it, read "It doesn\'t flash" in the README.'
+        'This is the newest version that these packages lead to. Nothing was written to a phone. Before you flash any '
+        f'of it, read {HELP}#it-doesnt-flash'
     )
 
 
@@ -1489,8 +1992,15 @@ def arguments(words=None):
         sub.add_argument('--serial', help='serial number of the phone, if several are connected')
         return sub
 
+    def images(sub, text):
+        text += '; may be given several times'
+        sub.add_argument('--images', type=Path, action='append', default=[], metavar='PLACE', help=text)
+
     def question(sub):
         about = sub.add_argument_group('instead of the phone on the cable')
+        images(
+            about, 'folder or file with images of the present version, with those of system and vendor or with super'
+        )
         about.add_argument(
             '--props',
             type=Path,
@@ -1498,7 +2008,7 @@ def arguments(words=None):
             metavar='FILE',
             help='saved output of "adb shell getprop", or a build.prop; may be given several times',
         )
-        about.add_argument('--updater', type=Path, metavar='FILE', help=f'copy of the updater app, {UPDATER}')
+        about.add_argument('--updater', type=Path, metavar='FILE', help=f'the updater app, {UPDATER}')
         about.add_argument('--model', help='ro.product.model, such as Z2572N')
         about.add_argument('--maker', help='ZTE (default) or NUBIA, as the updater says it')
         about.add_argument('--software', metavar='TEXT', help='the whole version that the updater sends')
@@ -1510,7 +2020,7 @@ def arguments(words=None):
             '--certificates',
             type=Path,
             metavar='FILE',
-            help='copy of the phone\'s /system/etc/security/otacerts.zip, otherwise it is read from the phone',
+            help='copy of the phone\'s /system/etc/security/otacerts.zip, otherwise the phone or its images are asked',
         )
         about.add_argument('--unsigned', action='store_true', help='don\'t check the signatures')
 
@@ -1545,14 +2055,10 @@ def arguments(words=None):
         metavar='PACKAGE',
         help='packages, or folders with packages, in any order; default: packages',
     )
-    sub.add_argument(
-        '--images',
-        type=Path,
-        action='append',
-        default=[],
-        metavar='PLACE',
-        help='folder or file with images of the present version, under any name; what isn\'t there is read from the '
-        'phone; may be given several times',
+    images(
+        sub,
+        'folder or file with images of the present version, under any name, also super; what isn\'t there is read from '
+        'the phone',
     )
     sub.add_argument(
         '--into',
@@ -1567,7 +2073,7 @@ def arguments(words=None):
     sub.add_argument(
         '--keep',
         action='store_true',
-        help='keep the versions in between, and what was read from the phone, which is no backup',
+        help='keep the versions in between, and what was read from the phone or out of super, which is no backup',
     )
     sub.add_argument(
         '--extractor', type=Path, metavar='FILE', help='your own ota_extractor instead of the one of LineageOS'
@@ -1581,8 +2087,11 @@ def main(words=None):
     try:
         if 'into' in options:
             options.into.parent.mkdir(parents=True, exist_ok=True)
+        if absent := next((path for path in options.images if not path.exists()), None):
+            raise Trouble(f'{absent} doesn\'t exist.')
+        phone, dump = functools.cache(lambda: Adb(options.serial)), dump_in(options)
         with alone(options.into.parent) if 'into' in options else contextlib.nullcontext():
-            return options.run(options, functools.cache(lambda: Adb(options.serial)))
+            return options.run(options, lambda: dump or phone(), None if dump else phone)
     except Trouble as trouble:
         say(f'\n{trouble}', to=sys.stderr)
     except OSError as fault:
